@@ -25,7 +25,24 @@ jobs:
           pip install buildozer 'cython==0.29.36' setuptools
       - name: Build APK
         run: |
+          python -m py_compile main.py
+          mkdir -p "$ANDROID_HOME/tools/bin"
+          cat > "$ANDROID_HOME/tools/bin/sdkmanager" <<'SH'
+          #!/usr/bin/env bash
+          set -e
+          args=()
+          for arg in "$@"; do
+            if [[ "$arg" == build-tools\;* ]]; then arg='build-tools;35.0.0'; fi
+            args+=("$arg")
+          done
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${args[@]}" | sed '/build-tools;.*rc[0-9]/d'
+          SH
+          chmod +x "$ANDROID_HOME/tools/bin/sdkmanager"
+          sed -i "/^android.api =/a android.sdk_path = $ANDROID_HOME" buildozer.spec
+          set +o pipefail
           yes | buildozer android debug
+          result=${PIPESTATUS[1]}
+          exit "$result"
       - uses: actions/upload-artifact@v4
         with:
           name: TelegramChatAnalyzer-v1.0-ARM64
