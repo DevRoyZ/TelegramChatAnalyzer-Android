@@ -51,7 +51,8 @@ class Analyzer(App):
         p.add_widget(self.button('Tải chủ đề (Topic)',lambda:self.submit_action(self.load_topics)))
         self.field(p,'topic_search','Tìm chủ đề');self.fields['topic_search'].bind(text=lambda w,v:self.filter_topics(v))
         self.topic=Spinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
-        self.field(p,'limit','Số tin nhắn tối đa');self.fields['limit'].text='1000'
+        self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='1000'
+        p.add_widget(self.button('Quét toàn bộ lịch sử',lambda:setattr(self.fields['limit'],'text','0')))
         self.field(p,'from','Từ ngày YYYY-MM-DD (tùy chọn)');self.field(p,'to','Đến ngày YYYY-MM-DD (tùy chọn)')
         row=BoxLayout(size_hint_y=None,height=dp(52));self.bots=CheckBox(active=True,size_hint_x=.2);row.add_widget(self.bots);row.add_widget(Label(text='Bỏ qua bot'));p.add_widget(row)
         p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
@@ -147,20 +148,19 @@ class Analyzer(App):
         self.topics=topics;Clock.schedule_once(lambda dt:self.filter_topics(''));self.show(f'{len(topics)} chủ đề')
     async def scan(self,d):
         entity=self.groups[d['group']];limit=int(d['limit'] or 1000)
-        if not 1<=limit<=100000:raise ValueError('Giới hạn 1–100000')
+        if limit<0:raise ValueError('Nhập 0 để quét toàn bộ hoặc số dương')
         topic=self.topics.get(d['topic'])
         if d['topic']!='Toàn nhóm' and topic is None:raise ValueError('Chọn lại Topic')
-        if getattr(entity,'forum',False) and topic is None:raise ValueError('Hãy tải và chọn Topic để tránh quét nhầm')
         def date(v):return datetime.strptime(v,'%Y-%m-%d').replace(tzinfo=timezone.utc).date() if v else None
         lo,hi=date(d['from']),date(d['to'])
         if lo and hi and lo>hi:raise ValueError('Khoảng ngày không hợp lệ')
         self.cancel=False; totals=Counter(); per=defaultdict(Counter); contents=Counter(); authors=defaultdict(set); names={}; raw=[]; seen=0; originals={}
         kwargs={'reply_to':topic} if topic is not None else {}
-        async for m in self.client.iter_messages(entity,limit=limit,**kwargs):
+        async for m in self.client.iter_messages(entity,limit=limit or None,**kwargs):
             if self.cancel:break
             seen+=1
             if seen%25==0:
-                percent=seen*100/limit;Clock.schedule_once(lambda dt,p=percent:setattr(self.progress,'value',p));self.show(f'Đã đọc {seen}/{limit}')
+                percent=min(100,seen*100/limit) if limit else 0;Clock.schedule_once(lambda dt,p=percent:setattr(self.progress,'value',p));self.show(f'Đã đọc {seen}/{limit}' if limit else f'Đã đọc {seen} tin nhắn (toàn bộ lịch sử)')
             if lo and m.date.date()<lo:break
             if hi and m.date.date()>hi:continue
             if m.action or m.sender_id is None:continue
