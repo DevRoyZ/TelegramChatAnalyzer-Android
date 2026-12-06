@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.3[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -121,8 +121,10 @@ class Analyzer(App):
         p=self.section(self.scan_page,'03  Thực hiện');p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
         self.progress=ProgressBar(max=100,value=0,size_hint_y=None,height=dp(20));p.add_widget(self.progress)
         p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
-        p=self.section(self.scan_page,'04  Merchant Intelligence');self.field(p,'merchant_limit','Số thương gia kiểm tra (1–100)');self.fields['merchant_limit'].text='30'
+        p=self.section(self.scan_page,'04  Merchant Intelligence');self.field(p,'merchant_limit','Số thương gia (0 = tất cả)');self.fields['merchant_limit'].text='0'
         p.add_widget(self.button('Phân tích bot thương gia',lambda:self.submit_action(self.merchant)))
+        p.add_widget(self.button('Tiếp tục phân tích đã lưu',lambda:self.submit_action(self.resume_merchant)))
+        p.add_widget(self.button('Dừng phân tích',lambda:setattr(self,'cancel',True)))
         p=self.page('result');self.heading(p,'Kết quả phân tích')
         self.tabs=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(4));p.add_widget(self.tabs)
         for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content'),('Bot','merchant')]:
@@ -263,14 +265,14 @@ class Analyzer(App):
         Clock.schedule_once(lambda dt:setattr(self.summary,'text',summary))
         Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
     async def merchant(self,d):
-        import math
+        import math, sqlite3, hashlib
         from telethon import functions, types
         from telethon.errors import FloodWaitError
         if not self.client or not await self.client.is_user_authorized():raise ValueError('Cần đăng nhập')
         tables=getattr(self,'scan_tables',None)
         if not tables:raise ValueError('Quét nhóm trước')
-        limit=int(d['merchant_limit'] or 30)
-        if not 1<=limit<=100:raise ValueError('Chọn từ 1 đến 100')
+        limit=int(d['merchant_limit'] or 0)
+        if limit<0:raise ValueError('Nhập 0 hoặc số dương')
         self.cancel=False
         candidates=defaultdict(list)
         pattern=re.compile(r'\b(?:bán|giá|order|sale|mở bán|cung cấp|nhận nâng cấp|ib mua|inbox mua)\b|\d+\s*(?:k\b|đ\b|vnd\b|usd\b)',re.I)
@@ -279,11 +281,21 @@ class Analyzer(App):
         def stats(rows):
             days={datetime.fromisoformat(x[1]).date() for x in rows}
             span=(max(days)-min(days)).days+1
-            score=50*min(span/365,1)+30*len(days)/span+20*min(math.log1p(len(rows))/math.log1p(500),1)
+            score=50*min(span/365,1)+30*len(days)/span*min(span/30,1)+20*min(math.log1p(len(rows))/math.log1p(500),1)
             return span,len(days),round(score,2)
-        selected=sorted(candidates.values(),key=lambda x:stats(x)[2],reverse=True)[:limit]
+        selected=sorted(candidates.values(),key=lambda x:stats(x)[2],reverse=True)[:limit or None]
         links=re.compile(r'(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})',re.I)
         cache={}; merchants=[]; details=[]
+        db=sqlite3.connect(os.path.join(self.user_data_dir,'merchant.sqlite'))
+        db.execute('CREATE TABLE IF NOT EXISTS checkpoint (job TEXT, uid TEXT, merchant TEXT, details TEXT, PRIMARY KEY(job,uid))')
+        db.execute('CREATE TABLE IF NOT EXISTS snapshots (stamp TEXT, bot TEXT, mau INTEGER, username TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY, data TEXT, settings TEXT)')
+        job=hashlib.sha256(json.dumps([tables,limit],ensure_ascii=False).encode()).hexdigest()
+        db.execute('INSERT OR REPLACE INTO pending VALUES (1,?,?)',(json.dumps(tables,ensure_ascii=False),json.dumps({'merchant_limit':str(limit)})))
+        if not d.get('resume'):db.execute('DELETE FROM checkpoint WHERE job=?',(job,))
+        db.commit()
+        saved={u:(json.loads(m),json.loads(t)) for u,m,t in db.execute('SELECT uid,merchant,details FROM checkpoint WHERE job=?',(job,))}
+        stamp=datetime.now(timezone.utc).isoformat()
         async def call(fn):
             while not self.cancel:
                 try:
@@ -300,6 +312,9 @@ class Analyzer(App):
         for i,rows in enumerate(selected):
             if self.cancel:break
             row=rows[0];uid,name,user=row[2:5];span,days,score=stats(rows)
+            if uid in saved:
+                old,old_details=saved[uid];merchants.append(old);details.extend(old_details);continue
+            start_details=len(details)
             self.show(f'Kiểm tra thương gia {i+1}/{len(selected)}')
             bio='';status='OK';bots=[];channels=[]
             try:
@@ -309,7 +324,7 @@ class Analyzer(App):
                 full=await call(lambda:self.client(functions.users.GetFullUserRequest(person)))
                 if full is None:break
                 bio=full.full_user.about or ''
-                refs=list(dict.fromkeys(x.lower() for x in links.findall(bio)))[:10]
+                refs=list(dict.fromkeys([x.lower() for x in links.findall(bio)]+[x.lower() for row in rows for x in links.findall(row[5]) if x.lower().endswith('bot')]))[:20]
                 for ref in refs:
                     if self.cancel:break
                     try:
@@ -334,18 +349,41 @@ class Analyzer(App):
             except Exception as e:status=type(e).__name__+': '+str(e)
             mau=max((x[1] for x in bots if x[1] is not None),default=None)
             members=max((x[1] for x in channels if x[1] is not None),default=None)
+            if self.cancel:
+                del details[start_details:];break
             merchants.append([uid,name,user,len(rows),span,days,score,mau,members,', '.join(x[0] for x in bots),', '.join(x[0] for x in channels),status])
+            db.execute('INSERT OR REPLACE INTO checkpoint VALUES (?,?,?,?)',(job,uid,json.dumps(merchants[-1]),json.dumps(details[start_details:])))
+            for ref,count,bid in bots:
+                if count is not None:db.execute('INSERT INTO snapshots VALUES (?,?,?,?)',(stamp,bid,count,ref))
+            db.commit()
         merchants.sort(key=lambda x:(x[7] is not None,x[7] or 0,x[6]),reverse=True)
         ranked=[[i+1,*x] for i,x in enumerate(merchants)]
         out=dict(tables)
         out['07_Thuong_gia']=[['Hạng','ID','Tên','Username','Bài nghi bán','Ngày thâm niên','Ngày đăng','Điểm hoạt động','MAU bot lớn nhất','Thành viên kênh lớn nhất','Bot','Kênh','Trạng thái'],*ranked]
         out['08_Bot_kenh']=[['ID thương gia','Username','Username liên kết','Loại','Số người','ID liên kết','Link','Trạng thái'],*details]
-        out['09_Phuong_phap']=[['Ghi chú'],['Xếp theo MAU bot lớn nhất, sau đó điểm hoạt động. Thiếu MAU không phải 0.'],['Bài bán nhận diện bằng từ khóa; không xác minh giao dịch.'],['Bot chung nhận diện bằng ID liên kết; không cộng MAU giữa các bot.'],['Chỉ đọc liên kết trong bio, tối đa 10 liên kết mỗi người.'],[datetime.now(timezone.utc).isoformat()]]
+        out['10_Top_hoat_dong']=[['ID','Tên','Username','Bài nghi bán','Ngày thâm niên','Ngày đăng','Điểm hoạt động','MAU','Thành viên','Bot','Kênh','Trạng thái'],*sorted(merchants,key=lambda x:x[6],reverse=True)]
+        grouped=defaultdict(list)
+        for x in details:
+            if x[3]=='Bot':grouped[x[5]].append(x)
+        out['11_Bot_rieng_biet']=[['ID bot','Username','MAU','Thương gia liên kết'],*sorted([[bid,rs[0][2],max((x[4] for x in rs if x[4] is not None),default=None),', '.join(sorted({x[1] or x[0] for x in rs}))] for bid,rs in grouped.items()],key=lambda x:(x[2] is not None,x[2] or 0),reverse=True)]
+        out['12_Lich_su_MAU']=[['UTC','ID bot','MAU','Username'],*list(db.execute('SELECT DISTINCT stamp,bot,mau,username FROM snapshots ORDER BY stamp DESC'))]
+        db.close()
+        out['09_Phuong_phap']=[['Ghi chú'],['Xếp theo MAU bot lớn nhất, sau đó điểm hoạt động. Thiếu MAU không phải 0.'],['Bài bán nhận diện bằng từ khóa; không xác minh giao dịch.'],['Bot chung nhận diện bằng ID liên kết; không cộng MAU giữa các bot.'],['Đọc bio và bot trong bài đăng, tối đa 20 liên kết; không chứng minh quyền sở hữu.'],[datetime.now(timezone.utc).isoformat()]]
         self.last=self.export(out)
+        if not hasattr(self,'results'):self.results={}
         self.results['merchant']=[[x[0],x[2], '@'+x[3], 'MAU: '+str(x[8] if x[8] is not None else 'N/A'), 'Bot: '+x[10], 'Điểm: '+str(x[7])] for x in ranked]
         Clock.schedule_once(lambda dt:self.go('result'))
         Clock.schedule_once(lambda dt:self.display('merchant'))
         self.show(f'Đã kiểm tra {len(ranked)} thương gia'+(' (dừng sớm)' if self.cancel else ''))
+    async def resume_merchant(self,d):
+        import sqlite3
+        path=os.path.join(self.user_data_dir,'merchant.sqlite')
+        if not os.path.isfile(path):raise ValueError('Chưa có tiến độ lưu')
+        with sqlite3.connect(path) as db:
+            row=db.execute('SELECT data,settings FROM pending WHERE id=1').fetchone()
+        if not row:raise ValueError('Chưa có tiến độ lưu')
+        self.scan_tables=json.loads(row[0]);d.update(json.loads(row[1]));d['resume']=True
+        await self.merchant(d)
     def finish(self):
         self.progress.value=100;self.go('result');self.display('senders');self.share('xlsx')
     def display(self,k):
