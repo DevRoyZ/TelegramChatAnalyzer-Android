@@ -45,6 +45,6 @@ jobs:
           exit "$result"
       - uses: actions/upload-artifact@v4
         with:
-          name: TelegramChatAnalyzer-v1.2.1-ARM64
+          name: TelegramChatAnalyzer-v1.3-ARM64
           path: bin/*.apk
           if-no-files-found: error
