@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4.1[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4.2[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -123,6 +123,7 @@ class Analyzer(App):
         p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
         p=self.section(self.scan_page,'04  Merchant Intelligence');self.field(p,'merchant_limit','Số thương gia (0 = tất cả)');self.fields['merchant_limit'].text='0'
         p.add_widget(self.button('Phân tích bot thương gia',lambda:self.submit_action(self.merchant)))
+        p.add_widget(self.button('Nhập Excel / JSON đã quét',self.import_old))
         p.add_widget(self.button('Tiếp tục phân tích đã lưu',lambda:self.submit_action(self.resume_merchant)))
         p.add_widget(self.button('Dừng phân tích',lambda:setattr(self,'cancel',True)))
         p=self.page('result');self.heading(p,'Kết quả phân tích')
@@ -294,6 +295,17 @@ class Analyzer(App):
         job=hashlib.sha256(json.dumps([tables,limit],ensure_ascii=False).encode()).hexdigest()
         db.execute('INSERT OR REPLACE INTO pending VALUES (1,?,?)',(json.dumps(tables,ensure_ascii=False),json.dumps({'merchant_limit':str(limit)})))
         if not d.get('resume'):db.execute('DELETE FROM checkpoint WHERE job=?',(job,))
+        if d.get('resume') and getattr(self,'imported_merchants',None):
+            old_rows,old_details=self.imported_merchants
+            by_id=defaultdict(list)
+            for x in old_details:by_id[str(x[0])].append(x)
+            allowed={str(x[0][2]) for x in selected}
+            for x in old_rows:
+                uid=str(x[1])
+                if uid in allowed and x[12]=='OK':
+                    db.execute('INSERT OR IGNORE INTO checkpoint VALUES (?,?,?,?)',(job,uid,json.dumps(x[1:]),json.dumps(by_id[uid])))
+            self.imported_merchants=None
+            db.execute('DELETE FROM imported WHERE id=1')
         db.commit()
         saved={u:(json.loads(m),json.loads(t)) for u,m,t in db.execute('SELECT uid,merchant,details FROM checkpoint WHERE job=?',(job,))}
         stamp=datetime.now(timezone.utc).isoformat()
@@ -340,6 +352,7 @@ class Analyzer(App):
         for i,rows in enumerate(selected):
             if self.cancel:break
             row=rows[0];uid,name,user=row[2:5];span,days,score=stats(rows)
+            uid=str(uid)
             if uid in saved:
                 old,old_details=saved[uid];merchants.append(old);details.extend(old_details);continue
             start_details=len(details)
@@ -416,6 +429,9 @@ class Analyzer(App):
         if not os.path.isfile(path):raise ValueError('Chưa có tiến độ lưu')
         with sqlite3.connect(path) as db:
             row=db.execute('SELECT data,settings FROM pending WHERE id=1').fetchone()
+            db.execute('CREATE TABLE IF NOT EXISTS imported (id INTEGER PRIMARY KEY, merchants TEXT, details TEXT)')
+            imported=db.execute('SELECT merchants,details FROM imported WHERE id=1').fetchone()
+            if imported:self.imported_merchants=(json.loads(imported[0]),json.loads(imported[1]))
         if not row:raise ValueError('Chưa có tiến độ lưu')
         self.scan_tables=json.loads(row[0]);d.update(json.loads(row[1]));d['resume']=True
         await self.merchant(d)
@@ -455,6 +471,72 @@ class Analyzer(App):
             for row in tables['05_Du_lieu_goc']:
                 w.writerow([("'"+v) if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in row])
         return base
+    def import_old(self):
+        if self.busy:self.show('Đang chạy tác vụ');return
+        try:
+            from jnius import autoclass
+            from android import activity
+            Intent=autoclass('android.content.Intent')
+            a=autoclass('org.kivy.android.PythonActivity').mActivity
+            intent=Intent(Intent.ACTION_OPEN_DOCUMENT);intent.addCategory(Intent.CATEGORY_OPENABLE);intent.setType('*/*')
+            def result(request,code,data):
+                if request!=772:return
+                activity.unbind(on_activity_result=result)
+                if code!=-1 or data is None:return
+                self.busy=True
+                def worker():
+                    path=os.path.join(self.user_data_dir,'import.tmp')
+                    try:
+                        stream=a.getContentResolver().openInputStream(data.getData())
+                        out=autoclass('java.io.FileOutputStream')(path)
+                        buf=bytearray(65536);total=0
+                        try:
+                            while True:
+                                n=stream.read(buf)
+                                if n<0:break
+                                total+=n
+                                if total>100*1024*1024:raise ValueError('File vượt 100 MB')
+                                out.write(buf,0,n)
+                        finally:out.close();stream.close()
+                        self.load_old(path)
+                    except Exception as e:self.show('Nhập lỗi: '+str(e))
+                    finally:
+                        if os.path.exists(path):os.remove(path)
+                        self.busy=False
+                threading.Thread(target=worker,daemon=True).start()
+            activity.bind(on_activity_result=result);a.startActivityForResult(intent,772)
+        except Exception as e:self.show(str(e))
+    def load_old(self,path):
+        import zipfile, sqlite3
+        if zipfile.is_zipfile(path):
+            from openpyxl import load_workbook
+            with open(path,'rb') as src:
+                wb=load_workbook(src,read_only=True,data_only=True)
+                try:tables={ws.title:[list(row) for row in ws.values] for ws in wb}
+                finally:wb.close()
+        else:
+            with open(path,encoding='utf-8-sig') as src:tables=json.load(src)
+        required=['01_Tong_quan','05_Du_lieu_goc']
+        if not isinstance(tables,dict) or any(k not in tables for k in required):raise ValueError('Cần Excel/JSON xuất từ Telegram Analyzer')
+        raw=tables['05_Du_lieu_goc']
+        if not raw or len(raw[0])!=7:raise ValueError('Sai cấu trúc dữ liệu gốc')
+        for row in raw[1:]:
+            if len(row)!=7:raise ValueError('Sai cấu trúc tin nhắn')
+            row[2]=str(row[2]);row[4]=str(row[4] or '');row[5]=str(row[5] or '')
+            datetime.fromisoformat(row[1])
+        old=tables.get('07_Thuong_gia',[])
+        details=tables.get('08_Bot_kenh',[])
+        if old and any(len(x)!=13 for x in old):raise ValueError('Sai cấu trúc thương gia')
+        if details and any(len(x)!=8 for x in details):raise ValueError('Sai cấu trúc bot')
+        base={k:v for k,v in tables.items() if k[:2] in ('01','02','03','04','05','06')}
+        self.scan_tables=base
+        self.imported_merchants=(old[1:],details[1:]) if old else None
+        with sqlite3.connect(os.path.join(self.user_data_dir,'merchant.sqlite')) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY, data TEXT, settings TEXT)')
+            db.execute('INSERT OR REPLACE INTO pending VALUES (1,?,?)',(json.dumps(base,ensure_ascii=False),json.dumps({'merchant_limit':'0'})))
+            db.execute('CREATE TABLE IF NOT EXISTS imported (id INTEGER PRIMARY KEY, merchants TEXT, details TEXT)')
+            db.execute('INSERT OR REPLACE INTO imported VALUES (1,?,?)',(json.dumps(old[1:]),json.dumps(details[1:])))
+        self.show(f'Đã nhập {len(raw)-1} tin nhắn, {max(0,len(old)-1)} thương gia. Chọn Tiếp tục phân tích đã lưu.')
     def share(self,ext,base=None):
         base=base or self.last
         if not base:self.show('Chưa có dữ liệu');return
