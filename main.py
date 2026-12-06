@@ -7,13 +7,10 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.spinner import Spinner
-from telethon import TelegramClient
-from telethon.errors import SessionPasswordNeededError
 
 class Analyzer(App):
     def build(self):
-        self.loop=asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever,daemon=True).start()
+        self.loop=None
         self.client=None; self.groups={}; self.busy=False; self.need_password=False
         root=BoxLayout(orientation='vertical',padding=8,spacing=4)
         self.fields={}
@@ -21,13 +18,19 @@ class Analyzer(App):
             w=TextInput(hint_text=hint,password=secret,multiline=False,size_hint_y=None,height='38dp')
             self.fields[key]=w; root.add_widget(w)
         for title,action in [('1. Send code / reconnect',self.connect),('2. Sign in',self.login),('3. Load groups',self.load),('4. Scan group',self.scan),('Log out',self.logout)]:
-            b=Button(text=title,size_hint_y=None,height='38dp'); b.bind(on_release=lambda _,a=action:self.run(a)); root.add_widget(b)
+            b=Button(text=title,size_hint_y=None,height='38dp'); b.bind(on_release=lambda _,a=action:self.submit_action(a)); root.add_widget(b)
         self.group=Spinner(text='Select group',values=[],size_hint_y=None,height='38dp'); root.add_widget(self.group)
         self.status=Label(text='Ready',size_hint_y=None,height='32dp'); root.add_widget(self.status)
         self.output=TextInput(readonly=True); root.add_widget(self.output)
         return root
-    def run(self,action):
+    def submit_action(self,action):
         if self.busy:return
+        if self.loop is None:
+            try:
+                self.loop=asyncio.new_event_loop()
+                threading.Thread(target=self.loop.run_forever,daemon=True).start()
+            except Exception as e:
+                self.show('Async init: '+str(e)); return
         self.busy=True
         data={k:w.text.strip() for k,w in self.fields.items()}; data['group']=self.group.text
         async def job():
@@ -37,6 +40,7 @@ class Analyzer(App):
         asyncio.run_coroutine_threadsafe(job(),self.loop)
     def show(self,s): Clock.schedule_once(lambda dt:setattr(self.status,'text',s))
     async def connect(self,d):
+        from telethon import TelegramClient
         if self.client: await self.client.disconnect()
         self.need_password=False
         self.client=TelegramClient(os.path.join(self.user_data_dir,'telegram'),int(d['id']),d['hash'])
@@ -44,6 +48,7 @@ class Analyzer(App):
         if await self.client.is_user_authorized():self.show('Already signed in');return
         await self.client.send_code_request(d['phone']);self.show('Code sent')
     async def login(self,d):
+        from telethon.errors import SessionPasswordNeededError
         if not self.client:raise ValueError('Send code first')
         if not await self.client.is_user_authorized():
             if not self.need_password:
