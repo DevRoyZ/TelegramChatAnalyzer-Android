@@ -76,7 +76,7 @@ class ModernButton(Button):
 class ModernSpinner(Spinner):
     def __init__(self, **kw):
         super().__init__(**kw);self.background_normal='';self.background_down='';self.background_color=(0,0,0,0);rounded(self,SURFACE)
-        self.padding=[dp(12),dp(8)];self.shorten=True;self.shorten_from='right';self.bind(size=lambda w,v:setattr(w,'text_size',(max(0,v[0]-dp(24)),v[1])))
+        self.halign='center';self.valign='middle';self.padding=[dp(12),dp(8)];self.shorten=True;self.shorten_from='right';self.bind(size=lambda w,v:setattr(w,'text_size',(max(0,v[0]-dp(24)),v[1])))
 
 class Option(SpinnerOption):
     def __init__(self, **kw):
@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.2[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.2.1[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -126,7 +126,7 @@ class Analyzer(App):
         for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content')]:
             self.tabs.add_widget(self.button(title,lambda k=key:self.display(k)))
         self.summary=Label(text='Chưa có kết quả',size_hint_y=None,height=dp(72),font_size='18sp',halign='center');rounded(self.summary,SURFACE);p.add_widget(self.summary)
-        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_normal='',background_active='',background_color=(0,0,0,0),padding=[dp(12),dp(12)],foreground_color=(1,1,1,1));rounded(self.output,SURFACE);p.add_widget(self.output)
+        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_normal='',background_active='',background_color=(.125,.169,.231,1),padding=[dp(12),dp(12)],foreground_color=(1,1,1,1));p.add_widget(self.output)
         for ext in ('xlsx','csv','json'):
             p.add_widget(self.button('Lưu / chia sẻ '+ext.upper(),lambda e=ext:self.share(e)))
         p=self.page('history');self.heading(p,'Lịch sử xuất file')
@@ -144,7 +144,7 @@ class Analyzer(App):
         tone='primary' if t in ('Bắt đầu quét','Đăng nhập','Gửi mã / Kết nối lại','Lưu / chia sẻ XLSX') else ('danger' if t in ('Dừng quét','Đăng xuất') else 'secondary')
         b=ModernButton(text=t,tone=tone,size_hint_y=None,height=dp(54),font_size='15sp');b.bind(on_release=lambda *_:fn());return b
     def field(self,p,k,h,secret=False):
-        w=TextInput(hint_text=h,password=secret,multiline=False,size_hint_y=None,height=dp(54),padding=[dp(12),dp(15)],font_size='16sp',background_normal='',background_active='',background_color=(0,0,0,0),foreground_color=(1,1,1,1),hint_text_color=(.7,.75,.8,1));rounded(w,SURFACE);self.fields[k]=w;p.add_widget(w)
+        w=TextInput(hint_text=h,password=secret,multiline=False,size_hint_y=None,height=dp(54),padding=[dp(12),dp(15)],font_size='16sp',background_normal='',background_active='',background_color=(.125,.169,.231,1),foreground_color=(1,1,1,1),hint_text_color=(.7,.75,.8,1));label=Label(text=h,color=MUTED,font_size='14sp',size_hint_y=None,height=dp(25),halign='left',valign='middle');label.bind(size=lambda a,v:setattr(a,'text_size',v));p.add_widget(label);self.fields[k]=w;p.add_widget(w)
     def go(self,k):
         self.manager.current=k
         for key,b in self.nav_buttons.items():b.select(key==k)
