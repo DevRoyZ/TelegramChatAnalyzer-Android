@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.2.1[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.3[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -121,12 +121,14 @@ class Analyzer(App):
         p=self.section(self.scan_page,'03  Thực hiện');p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
         self.progress=ProgressBar(max=100,value=0,size_hint_y=None,height=dp(20));p.add_widget(self.progress)
         p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
+        p=self.section(self.scan_page,'04  Merchant Intelligence');self.field(p,'merchant_limit','Số thương gia kiểm tra (1–100)');self.fields['merchant_limit'].text='30'
+        p.add_widget(self.button('Phân tích bot thương gia',lambda:self.submit_action(self.merchant)))
         p=self.page('result');self.heading(p,'Kết quả phân tích')
         self.tabs=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(4));p.add_widget(self.tabs)
-        for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content')]:
+        for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content'),('Bot','merchant')]:
             self.tabs.add_widget(self.button(title,lambda k=key:self.display(k)))
         self.summary=Label(text='Chưa có kết quả',size_hint_y=None,height=dp(72),font_size='18sp',halign='center');rounded(self.summary,SURFACE);p.add_widget(self.summary)
-        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_normal='',background_active='',background_color=(.125,.169,.231,1),padding=[dp(12),dp(12)],foreground_color=(1,1,1,1));p.add_widget(self.output)
+        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_color=(.125,.169,.231,1),padding=[dp(12),dp(12)],foreground_color=(1,1,1,1));p.add_widget(self.output)
         for ext in ('xlsx','csv','json'):
             p.add_widget(self.button('Lưu / chia sẻ '+ext.upper(),lambda e=ext:self.share(e)))
         p=self.page('history');self.heading(p,'Lịch sử xuất file')
@@ -254,11 +256,96 @@ class Analyzer(App):
                 ratio=SequenceMatcher(None,a[:1000],b[:1000]).ratio()
                 if ratio>=.85:near.append([originals[a],originals[b],round(ratio,3),contents[a]+contents[b]])
         tables={'01_Tong_quan':[['Nhóm','Topic','Tin nhắn','Người gửi','Đã đọc','Dừng sớm'],[d['group'],d['topic'],len(raw),len(totals),seen,self.cancel]],'02_Top_nguoi_gui':[['ID','Tên','Username','Số tin'],*senders],'03_Top_lap_lai':[['ID','Tên','Nội dung','Số lần','Lượt lặp'],*repeats],'04_Noi_dung_lap':[['Nội dung','Số lần','Người gửi'],*content],'05_Du_lieu_goc':[['ID tin','UTC','ID người gửi','Tên','Username','Nội dung','Link'],*raw],'06_Bai_dang_gan_giong':[['Nội dung A','Nội dung B','Độ giống','Tổng lượt'],*near]}
+        self.scan_tables=tables
         self.last=self.export(tables)
         self.results={'senders':senders,'repeats':repeats,'content':content}
         summary=f'{len(raw):,} tin nhắn   |   {len(totals):,} người gửi'
         Clock.schedule_once(lambda dt:setattr(self.summary,'text',summary))
         Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
+    async def merchant(self,d):
+        import math
+        from telethon import functions, types
+        from telethon.errors import FloodWaitError
+        if not self.client or not await self.client.is_user_authorized():raise ValueError('Cần đăng nhập')
+        tables=getattr(self,'scan_tables',None)
+        if not tables:raise ValueError('Quét nhóm trước')
+        limit=int(d['merchant_limit'] or 30)
+        if not 1<=limit<=100:raise ValueError('Chọn từ 1 đến 100')
+        self.cancel=False
+        candidates=defaultdict(list)
+        pattern=re.compile(r'\b(?:bán|giá|order|sale|mở bán|cung cấp|nhận nâng cấp|ib mua|inbox mua)\b|\d+\s*(?:k\b|đ\b|vnd\b|usd\b)',re.I)
+        for row in tables['05_Du_lieu_goc'][1:]:
+            if row[4] and pattern.search(row[5]):candidates[row[2]].append(row)
+        def stats(rows):
+            days={datetime.fromisoformat(x[1]).date() for x in rows}
+            span=(max(days)-min(days)).days+1
+            score=50*min(span/365,1)+30*len(days)/span+20*min(math.log1p(len(rows))/math.log1p(500),1)
+            return span,len(days),round(score,2)
+        selected=sorted(candidates.values(),key=lambda x:stats(x)[2],reverse=True)[:limit]
+        links=re.compile(r'(?:@|(?:https?://)?t\.me/)([A-Za-z][A-Za-z0-9_]{3,31})',re.I)
+        cache={}; merchants=[]; details=[]
+        async def call(fn):
+            while not self.cancel:
+                try:
+                    result=await fn()
+                    await asyncio.sleep(.8)
+                    return result
+                except FloodWaitError as e:
+                    self.show(f'Telegram yêu cầu chờ {e.seconds}s')
+                    if e.seconds>120:raise
+                    for _ in range(e.seconds+1):
+                        if self.cancel:return None
+                        await asyncio.sleep(1)
+            return None
+        for i,rows in enumerate(selected):
+            if self.cancel:break
+            row=rows[0];uid,name,user=row[2:5];span,days,score=stats(rows)
+            self.show(f'Kiểm tra thương gia {i+1}/{len(selected)}')
+            bio='';status='OK';bots=[];channels=[]
+            try:
+                person=await call(lambda:self.client.get_entity(user))
+                if person is None:break
+                if str(person.id)!=uid:raise ValueError('Username đã đổi chủ hoặc ID không khớp')
+                full=await call(lambda:self.client(functions.users.GetFullUserRequest(person)))
+                if full is None:break
+                bio=full.full_user.about or ''
+                refs=list(dict.fromkeys(x.lower() for x in links.findall(bio)))[:10]
+                for ref in refs:
+                    if self.cancel:break
+                    try:
+                        if ref not in cache:
+                            target=await call(lambda:self.client.get_entity(ref))
+                            if target is None:break
+                            if isinstance(target,types.User) and target.bot:
+                                active=getattr(target,'bot_active_users',None)
+                                cache[ref]=('Bot',active,str(target.id))
+                            elif isinstance(target,types.Channel):
+                                info=await call(lambda:self.client(functions.channels.GetFullChannelRequest(target)))
+                                cache[ref]=('Kênh/nhóm',getattr(info.full_chat,'participants_count',None) if info else None,str(target.id))
+                            else:cache[ref]=('Khác',None,str(target.id))
+                        kind,count,target_id=cache[ref]
+                        details.append([uid,user,ref,kind,count,target_id,'https://t.me/'+ref,'OK' if count is not None else 'Không công khai'])
+                        if kind=='Bot':bots.append((ref,count,target_id))
+                        if kind=='Kênh/nhóm':channels.append((ref,count,target_id))
+                    except FloodWaitError:raise
+                    except Exception as e:details.append([uid,user,ref,'Lỗi',None,'','https://t.me/'+ref,type(e).__name__])
+            except FloodWaitError as e:
+                status=f'FloodWait {e.seconds}s';self.cancel=True
+            except Exception as e:status=type(e).__name__+': '+str(e)
+            mau=max((x[1] for x in bots if x[1] is not None),default=None)
+            members=max((x[1] for x in channels if x[1] is not None),default=None)
+            merchants.append([uid,name,user,len(rows),span,days,score,mau,members,', '.join(x[0] for x in bots),', '.join(x[0] for x in channels),status])
+        merchants.sort(key=lambda x:(x[7] is not None,x[7] or 0,x[6]),reverse=True)
+        ranked=[[i+1,*x] for i,x in enumerate(merchants)]
+        out=dict(tables)
+        out['07_Thuong_gia']=[['Hạng','ID','Tên','Username','Bài nghi bán','Ngày thâm niên','Ngày đăng','Điểm hoạt động','MAU bot lớn nhất','Thành viên kênh lớn nhất','Bot','Kênh','Trạng thái'],*ranked]
+        out['08_Bot_kenh']=[['ID thương gia','Username','Username liên kết','Loại','Số người','ID liên kết','Link','Trạng thái'],*details]
+        out['09_Phuong_phap']=[['Ghi chú'],['Xếp theo MAU bot lớn nhất, sau đó điểm hoạt động. Thiếu MAU không phải 0.'],['Bài bán nhận diện bằng từ khóa; không xác minh giao dịch.'],['Bot chung nhận diện bằng ID liên kết; không cộng MAU giữa các bot.'],['Chỉ đọc liên kết trong bio, tối đa 10 liên kết mỗi người.'],[datetime.now(timezone.utc).isoformat()]]
+        self.last=self.export(out)
+        self.results['merchant']=[[x[0],x[2], '@'+x[3], 'MAU: '+str(x[8] if x[8] is not None else 'N/A'), 'Bot: '+x[10], 'Điểm: '+str(x[7])] for x in ranked]
+        Clock.schedule_once(lambda dt:self.go('result'))
+        Clock.schedule_once(lambda dt:self.display('merchant'))
+        self.show(f'Đã kiểm tra {len(ranked)} thương gia'+(' (dừng sớm)' if self.cancel else ''))
     def finish(self):
         self.progress.value=100;self.go('result');self.display('senders');self.share('xlsx')
     def display(self,k):
