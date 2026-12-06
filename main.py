@@ -1,28 +1,86 @@
-import asyncio, threading, os
+import asyncio, threading, os, csv, json, re
+from datetime import datetime, timezone
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.textinput import TextInput
 from kivy.uix.button import Button
 from kivy.uix.label import Label
-from kivy.uix.spinner import Spinner
+from kivy.uix.spinner import Spinner, SpinnerOption
+from kivy.uix.screenmanager import ScreenManager, Screen
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.checkbox import CheckBox
+from kivy.uix.progressbar import ProgressBar
+
+class Option(SpinnerOption):
+    def __init__(self, **kw):
+        super().__init__(**kw); self.height=dp(56)
 
 class Analyzer(App):
     def build(self):
-        self.loop=None
-        self.client=None; self.groups={}; self.busy=False; self.need_password=False
-        root=BoxLayout(orientation='vertical',padding=8,spacing=4)
-        self.fields={}
-        for key,hint,secret in [('id','API ID',False),('hash','API hash',True),('phone','Phone (+84...)',False),('code','Login code',True),('password','2FA password',True),('limit','Message limit (default 5000)',False)]:
-            w=TextInput(hint_text=hint,password=secret,multiline=False,size_hint_y=None,height='38dp')
-            self.fields[key]=w; root.add_widget(w)
-        for title,action in [('1. Send code / reconnect',self.connect),('2. Sign in',self.login),('3. Load groups',self.load),('4. Scan group',self.scan),('Log out',self.logout)]:
-            b=Button(text=title,size_hint_y=None,height='38dp'); b.bind(on_release=lambda _,a=action:self.submit_action(a)); root.add_widget(b)
-        self.group=Spinner(text='Select group',values=[],size_hint_y=None,height='38dp'); root.add_widget(self.group)
-        self.status=Label(text='Ready',size_hint_y=None,height='32dp'); root.add_widget(self.status)
-        self.output=TextInput(readonly=True); root.add_widget(self.output)
+        Window.clearcolor=(.07,.10,.15,1)
+        Window.softinput_mode='below_target'
+        self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
+        self.manager=ScreenManager()
+        root=BoxLayout(orientation='vertical',padding=dp(12),spacing=dp(8))
+        nav=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(5))
+        for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
+            nav.add_widget(self.button(title,lambda k=key:self.go(k)))
+        root.add_widget(nav); root.add_widget(self.manager)
+        self.status=Label(text='Sẵn sàng',size_hint_y=None,height=dp(64),halign='center',valign='middle')
+        self.status.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(self.status)
+        p=self.page('login')
+        self.heading(p,'Kết nối Telegram')
+        for key,hint,secret in [('id','API ID',False),('hash','API Hash',True),('phone','Số điện thoại +84',False),('code','Mã OTP',True),('password','Mật khẩu 2FA (nếu có)',True)]:
+            self.field(p,key,hint,secret)
+        p.add_widget(self.button('Gửi mã / Kết nối lại',lambda:self.submit_action(self.connect)))
+        p.add_widget(self.button('Đăng nhập',lambda:self.submit_action(self.login)))
+        p.add_widget(self.button('Đăng xuất',lambda:self.submit_action(self.logout)))
+        p=self.page('scan');self.heading(p,'Chọn phạm vi phân tích')
+        p.add_widget(self.button('Tải danh sách nhóm',lambda:self.submit_action(self.load)))
+        self.field(p,'search','Tìm nhóm');self.fields['search'].bind(text=lambda w,v:self.filter_groups(v))
+        self.group=Spinner(text='Chọn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.group)
+        self.group.bind(text=lambda *a:self.reset_topics())
+        p.add_widget(self.button('Tải chủ đề (Topic)',lambda:self.submit_action(self.load_topics)))
+        self.field(p,'topic_search','Tìm chủ đề');self.fields['topic_search'].bind(text=lambda w,v:self.filter_topics(v))
+        self.topic=Spinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
+        self.field(p,'limit','Số tin nhắn tối đa');self.fields['limit'].text='1000'
+        self.field(p,'from','Từ ngày YYYY-MM-DD (tùy chọn)');self.field(p,'to','Đến ngày YYYY-MM-DD (tùy chọn)')
+        row=BoxLayout(size_hint_y=None,height=dp(52));self.bots=CheckBox(active=True,size_hint_x=.2);row.add_widget(self.bots);row.add_widget(Label(text='Bỏ qua bot'));p.add_widget(row)
+        p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
+        self.progress=ProgressBar(max=100,value=0,size_hint_y=None,height=dp(20));p.add_widget(self.progress)
+        p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
+        p=self.page('result');self.heading(p,'Kết quả phân tích')
+        self.tabs=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(4));p.add_widget(self.tabs)
+        for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content')]:
+            self.tabs.add_widget(self.button(title,lambda k=key:self.display(k)))
+        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_color=(.13,.18,.25,1),foreground_color=(1,1,1,1));p.add_widget(self.output)
+        for ext in ('xlsx','csv','json'):
+            p.add_widget(self.button('Lưu / chia sẻ '+ext.upper(),lambda e=ext:self.share(e)))
+        p=self.page('history');self.heading(p,'Lịch sử xuất file')
+        self.history=BoxLayout(orientation='vertical',size_hint_y=None,spacing=dp(8));self.history.bind(minimum_height=self.history.setter('height'));p.add_widget(self.history)
         return root
+    def page(self,key):
+        screen=Screen(name=key); scroll=ScrollView();p=BoxLayout(orientation='vertical',size_hint_y=None,spacing=dp(10),padding=dp(4));p.bind(minimum_height=p.setter('height'));scroll.add_widget(p);screen.add_widget(scroll);self.manager.add_widget(screen);return p
+    def heading(self,p,t):
+        p.add_widget(Label(text=t,font_size='22sp',size_hint_y=None,height=dp(48)))
+    def button(self,t,fn):
+        b=Button(text=t,size_hint_y=None,height=dp(54),background_normal='',background_color=(.15,.32,.55,1),font_size='15sp');b.bind(on_release=lambda *_:fn());return b
+    def field(self,p,k,h,secret=False):
+        w=TextInput(hint_text=h,password=secret,multiline=False,size_hint_y=None,height=dp(54),padding=[dp(12),dp(15)],font_size='16sp',background_color=(.16,.21,.29,1),foreground_color=(1,1,1,1),hint_text_color=(.7,.75,.8,1));self.fields[k]=w;p.add_widget(w)
+    def go(self,k):
+        self.manager.current=k
+        if k=='history':self.refresh_history()
+    def filter_groups(self,v):
+        self.group.values=[k for k in self.groups if v.casefold() in k.casefold()]
+    def filter_topics(self,v):
+        self.topic.values=['Toàn nhóm']+[k for k in self.topics if v.casefold() in k.casefold()]
+    def reset_topics(self):
+        self.topics={};self.topic.text='Toàn nhóm';self.filter_topics('')
     def submit_action(self,action):
         if self.busy:return
         if self.loop is None:
@@ -32,7 +90,7 @@ class Analyzer(App):
             except Exception as e:
                 self.show('Async init: '+str(e)); return
         self.busy=True
-        data={k:w.text.strip() for k,w in self.fields.items()}; data['group']=self.group.text
+        data={k:w.text.strip() for k,w in self.fields.items()}; data['group']=self.group.text; data['topic']=self.topic.text; data['bots']=self.bots.active
         async def job():
             try: await action(data)
             except Exception as e:self.show(type(e).__name__+': '+str(e))
@@ -45,7 +103,7 @@ class Analyzer(App):
         self.need_password=False
         self.client=TelegramClient(os.path.join(self.user_data_dir,'telegram'),int(d['id']),d['hash'])
         await self.client.connect()
-        if await self.client.is_user_authorized():self.show('Already signed in');return
+        if await self.client.is_user_authorized():self.show('Đã kết nối');Clock.schedule_once(lambda dt:self.go('scan'));return
         await self.client.send_code_request(d['phone']);self.show('Code sent')
     async def login(self,d):
         from telethon.errors import SessionPasswordNeededError
@@ -57,38 +115,134 @@ class Analyzer(App):
             if self.need_password:
                 if not d['password']:self.show('Enter 2FA password and sign in again');return
                 await self.client.sign_in(password=d['password']);self.need_password=False
-        self.show('Signed in')
+        self.show('Đã đăng nhập');Clock.schedule_once(lambda dt:self.go('scan'))
         Clock.schedule_once(lambda dt:self.clear_secrets())
     def clear_secrets(self):
         self.fields['code'].text=''; self.fields['password'].text=''
+
     async def load(self,d):
-        if not self.client or not await self.client.is_user_authorized():raise ValueError('Sign in first')
+        if not self.client or not await self.client.is_user_authorized():raise ValueError('Cần đăng nhập')
         self.groups={f'{x.name} [{x.id}]':x.entity for x in await self.client.get_dialogs() if x.is_group}
-        Clock.schedule_once(lambda dt:setattr(self.group,'values',list(self.groups)))
-        self.show(f'{len(self.groups)} groups')
+        Clock.schedule_once(lambda dt:self.filter_groups(''));self.show(f'{len(self.groups)} nhóm')
+    async def load_topics(self,d):
+        from telethon import functions
+        entity=self.groups[d['group']]
+        if not getattr(entity,'forum',False):self.show('Nhóm không có Topic');return
+        topics={};offset_date=None;offset_id=0;offset_topic=0
+        while True:
+            result=await self.client(functions.channels.GetForumTopicsRequest(channel=entity,offset_date=offset_date,offset_id=offset_id,offset_topic=offset_topic,limit=100))
+            batch=[t for t in result.topics if hasattr(t,'title')]
+            for t in batch:topics[f'{t.title} [{t.id}]']=t.id
+            if len(result.topics)<100 or not batch:break
+            t=batch[-1]; cursor=(t.date,t.top_message,t.id)
+            if cursor==(offset_date,offset_id,offset_topic):break
+            offset_date,offset_id,offset_topic=cursor
+        self.topics=topics;Clock.schedule_once(lambda dt:self.filter_topics(''));self.show(f'{len(topics)} chủ đề')
     async def scan(self,d):
-        entity=self.groups[d['group']]; limit=int(d['limit'] or 5000)
-        if not 1<=limit<=100000:raise ValueError('Limit: 1-100000')
-        totals=Counter(); per=defaultdict(Counter); content=Counter(); authors=defaultdict(set); names={}; count=0
-        async for m in self.client.iter_messages(entity,limit=limit):
+        entity=self.groups[d['group']];limit=int(d['limit'] or 1000)
+        if not 1<=limit<=100000:raise ValueError('Giới hạn 1–100000')
+        topic=self.topics.get(d['topic'])
+        if d['topic']!='Toàn nhóm' and topic is None:raise ValueError('Chọn lại Topic')
+        if getattr(entity,'forum',False) and topic is None:raise ValueError('Hãy tải và chọn Topic để tránh quét nhầm')
+        def date(v):return datetime.strptime(v,'%Y-%m-%d').replace(tzinfo=timezone.utc).date() if v else None
+        lo,hi=date(d['from']),date(d['to'])
+        if lo and hi and lo>hi:raise ValueError('Khoảng ngày không hợp lệ')
+        self.cancel=False; totals=Counter(); per=defaultdict(Counter); contents=Counter(); authors=defaultdict(set); names={}; raw=[]; seen=0; originals={}
+        kwargs={'reply_to':topic} if topic is not None else {}
+        async for m in self.client.iter_messages(entity,limit=limit,**kwargs):
+            if self.cancel:break
+            seen+=1
+            if seen%25==0:
+                percent=seen*100/limit;Clock.schedule_once(lambda dt,p=percent:setattr(self.progress,'value',p));self.show(f'Đã đọc {seen}/{limit}')
+            if lo and m.date.date()<lo:break
+            if hi and m.date.date()>hi:continue
             if m.action or m.sender_id is None:continue
-            uid=m.sender_id; totals[uid]+=1; count+=1
+            uid=m.sender_id
             if uid not in names:
-                s=m.sender
-                names[uid]=(' '.join(filter(None,[getattr(s,'first_name',None),getattr(s,'last_name',None)])) or getattr(s,'title',None) or str(uid))+f' [{uid}]'
-            t=' '.join((m.raw_text or '').casefold().split())
-            if t:per[uid][t]+=1;content[t]+=1;authors[t].add(uid)
-            if count%250==0:self.show(f'Scanned {count}')
-        repeats={u:sum(n-1 for n in c.values()) for u,c in per.items()}
-        lines=[f'Messages: {count} | Senders: {len(totals)}','\nTOP SENDERS']
-        lines += [f'{names[u]}: {n}' for u,n in totals.most_common(100)]
-        lines += ['\nTOP REPEATS']+[f'{names[u]}: {n} ({100*n/totals[u]:.1f}%)' for u,n in sorted(repeats.items(),key=lambda x:-x[1])[:100] if n]
-        lines += ['\nTOP CONTENT']+[f'{n} times / {len(authors[t])} senders: {t}' for t,n in content.most_common(100) if n>1]
-        result='\n'.join(lines);Clock.schedule_once(lambda dt:setattr(self.output,'text',result));self.show('Scan complete')
+                s=m.sender or await m.get_sender()
+                names[uid]=(' '.join(filter(None,[getattr(s,'first_name',None),getattr(s,'last_name',None)])) or getattr(s,'title',None) or str(uid),getattr(s,'username','') or '',bool(getattr(s,'bot',False)))
+            name,user,bot=names[uid]
+            if d['bots'] and bot:continue
+            text=m.raw_text or '';t=' '.join(text.casefold().split());totals[uid]+=1
+            if t:per[uid][t]+=1;contents[t]+=1;authors[t].add(uid);originals.setdefault(t,text)
+            link=f'https://t.me/{entity.username}/{m.id}' if getattr(entity,'username',None) else (f'https://t.me/c/{entity.id}/{m.id}' if hasattr(entity,'megagroup') else '')
+            raw.append([m.id,m.date.isoformat(),str(uid),name,user,text,link])
+        senders=[[str(u),names[u][0],names[u][1],n] for u,n in totals.most_common()]
+        repeats=[[str(u),names[u][0],originals[t],n,n-1] for u,c in per.items() for t,n in c.items() if n>1];repeats.sort(key=lambda x:-x[3])
+        content=[[originals[t],n,len(authors[t])] for t,n in contents.most_common() if n>1]
+        near=[]; candidates=[t for t,n in contents.most_common(150) if len(t)>=20]
+        for i,a in enumerate(candidates):
+            for b in candidates[i+1:]:
+                if min(len(a),len(b))/max(len(a),len(b))<.85:continue
+                ratio=SequenceMatcher(None,a[:1000],b[:1000]).ratio()
+                if ratio>=.85:near.append([originals[a],originals[b],round(ratio,3),contents[a]+contents[b]])
+        tables={'01_Tong_quan':[['Nhóm','Topic','Tin nhắn','Người gửi','Đã đọc','Dừng sớm'],[d['group'],d['topic'],len(raw),len(totals),seen,self.cancel]],'02_Top_nguoi_gui':[['ID','Tên','Username','Số tin'],*senders],'03_Top_lap_lai':[['ID','Tên','Nội dung','Số lần','Lượt lặp'],*repeats],'04_Noi_dung_lap':[['Nội dung','Số lần','Người gửi'],*content],'05_Du_lieu_goc':[['ID tin','UTC','ID người gửi','Tên','Username','Nội dung','Link'],*raw],'06_Bai_dang_gan_giong':[['Nội dung A','Nội dung B','Độ giống','Tổng lượt'],*near]}
+        self.last=self.export(tables)
+        self.results={'senders':senders,'repeats':repeats,'content':content}
+        Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
+    def finish(self):
+        self.progress.value=100;self.go('result');self.display('senders')
+    def display(self,k):
+        rows=getattr(self,'results',{}).get(k,[])
+        self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows[:100])
+    def export(self,tables):
+        from openpyxl import Workbook
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        from openpyxl.styles import Font
+        folder=os.path.join(self.user_data_dir,'exports');os.makedirs(folder,exist_ok=True)
+        base=os.path.join(folder,datetime.now().strftime('Telegram_%Y%m%d_%H%M%S_%f'))
+        wb=Workbook(write_only=True)
+        from openpyxl.cell import WriteOnlyCell
+        for name,rows in tables.items():
+            ws=wb.create_sheet(name);ws.freeze_panes='A2'
+            for i,row in enumerate(rows):
+                cells=[]
+                for v in row:
+                    if isinstance(v,str):v=ILLEGAL_CHARACTERS_RE.sub('',v)[:32767]
+                    c=WriteOnlyCell(ws,value=v)
+                    if isinstance(v,str):c.data_type='s'
+                    if i==0:c.font=Font(bold=True)
+                    cells.append(c)
+                ws.append(cells)
+        wb.save(base+'.xlsx')
+        with open(base+'.json','w',encoding='utf-8') as f:json.dump(tables,f,ensure_ascii=False)
+        with open(base+'.csv','w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f)
+            for row in tables['05_Du_lieu_goc']:
+                w.writerow([("'"+v) if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in row])
+        return base
+    def share(self,ext,base=None):
+        base=base or self.last
+        if not base:self.show('Chưa có dữ liệu');return
+        try:
+            from jnius import autoclass
+            from android import activity
+            Intent=autoclass('android.content.Intent'); PythonActivity=autoclass('org.kivy.android.PythonActivity')
+            a=PythonActivity.mActivity
+            intent=Intent(Intent.ACTION_CREATE_DOCUMENT);intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType({'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','csv':'text/csv','json':'application/json'}[ext]);intent.putExtra(Intent.EXTRA_TITLE,os.path.basename(base+'.'+ext))
+            def result(request,code,data):
+                if request!=771:return
+                activity.unbind(on_activity_result=result)
+                if code!=-1 or data is None:return
+                try:
+                    stream=a.getContentResolver().openOutputStream(data.getData())
+                    with open(base+'.'+ext,'rb') as f:
+                        while True:
+                            chunk=f.read(65536)
+                            if not chunk:break
+                            stream.write(bytearray(chunk))
+                    stream.close();self.show('Đã lưu file')
+                except Exception as e:self.show(str(e))
+            activity.bind(on_activity_result=result);a.startActivityForResult(intent,771)
+        except Exception as e:self.show(str(e))
+    def refresh_history(self):
+        self.history.clear_widgets();folder=os.path.join(self.user_data_dir,'exports')
+        if not os.path.isdir(folder):return
+        for name in sorted(os.listdir(folder),reverse=True):
+            if name.endswith('.xlsx'):
+                base=os.path.join(folder,name[:-5]);self.history.add_widget(self.button(name,lambda b=base:self.share('xlsx',b)))
     async def logout(self,d):
         if self.client:await self.client.log_out();self.client=None
-        self.groups={};Clock.schedule_once(lambda dt:self.reset_ui());self.show('Logged out')
-    def reset_ui(self):
-        self.output.text='';self.group.values=[];self.group.text='Select group';self.clear_secrets()
-
+        self.groups={};self.topics={};Clock.schedule_once(lambda dt:self.go('login'));self.show('Đã đăng xuất')
 if __name__=='__main__':Analyzer().run()
