@@ -16,6 +16,41 @@ from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.progressbar import ProgressBar
+from kivy.graphics import Color, RoundedRectangle
+from kivy.utils import get_color_from_hex
+
+BG=get_color_from_hex('#10151F')
+SURFACE=get_color_from_hex('#202B3B')
+ACCENT=get_color_from_hex('#A8C7FA')
+INK=get_color_from_hex('#10233E')
+MUTED=get_color_from_hex('#B5C3D8')
+
+def rounded(widget, color, radius=16):
+    with widget.canvas.before:
+        tint=Color(*color)
+        shape=RoundedRectangle(pos=widget.pos,size=widget.size,radius=[dp(radius)])
+    def sync(*args):
+        shape.pos=widget.pos;shape.size=widget.size
+    widget.bind(pos=sync,size=sync)
+    return tint
+
+class ModernButton(Button):
+    def __init__(self, tone='secondary', **kw):
+        super().__init__(**kw)
+        self.tone=tone;self.background_normal='';self.background_down='';self.background_color=(0,0,0,0)
+        self.tint=rounded(self,SURFACE)
+        self.bind(state=lambda *_:self.paint());self.paint()
+    def paint(self):
+        c=ACCENT if self.tone=='primary' else (get_color_from_hex('#452B37') if self.tone=='danger' else SURFACE)
+        self.tint.rgba=tuple(x*.82 for x in c[:3])+(1,) if self.state=='down' else c
+        self.color=INK if self.tone=='primary' else (1,1,1,1)
+    def select(self,active):
+        self.tone='primary' if active else 'secondary';self.paint()
+
+class ModernSpinner(Spinner):
+    def __init__(self, **kw):
+        super().__init__(**kw);self.background_normal='';self.background_down='';self.background_color=(0,0,0,0);rounded(self,SURFACE)
+        self.padding=[dp(12),dp(8)];self.shorten=True;self.shorten_from='right';self.bind(size=lambda w,v:setattr(w,'text_size',(max(0,v[0]-dp(24)),v[1])))
 
 class Option(SpinnerOption):
     def __init__(self, **kw):
@@ -25,17 +60,19 @@ class Analyzer(App):
     def build(self):
         font='/system/fonts/Roboto-Regular.ttf'
         if os.path.isfile(font):LabelBase.register(name='Roboto',fn_regular=font)
-        Window.clearcolor=(.07,.10,.15,1)
+        Window.clearcolor=BG
         Window.softinput_mode='below_target'
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
-        root=BoxLayout(orientation='vertical',padding=dp(12),spacing=dp(8))
-        nav=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(5))
+        root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.2[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        self.nav_buttons={}
+        nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
-            nav.add_widget(self.button(title,lambda k=key:self.go(k)))
-        root.add_widget(nav); root.add_widget(self.manager)
-        self.status=Label(text='Sẵn sàng',size_hint_y=None,height=dp(64),halign='center',valign='middle')
-        self.status.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(self.status)
+            b=self.button(title,lambda k=key:self.go(k));b.select(key=='login');self.nav_buttons[key]=b;nav.add_widget(b)
+        root.add_widget(self.manager)
+        self.status=Label(text='Sẵn sàng',size_hint_y=None,height=dp(56),font_size='13sp',color=MUTED,halign='center',valign='middle')
+        self.status.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(self.status);root.add_widget(nav)
         p=self.page('login')
         self.heading(p,'Kết nối Telegram')
         for key,hint,secret in [('id','API ID',False),('hash','API Hash',True),('phone','Số điện thoại +84',False),('code','Mã OTP',True),('password','Mật khẩu 2FA (nếu có)',True)]:
@@ -46,11 +83,11 @@ class Analyzer(App):
         p=self.page('scan');self.heading(p,'Chọn phạm vi phân tích')
         p.add_widget(self.button('Tải danh sách nhóm',lambda:self.submit_action(self.load)))
         self.field(p,'search','Tìm nhóm');self.fields['search'].bind(text=lambda w,v:self.filter_groups(v))
-        self.group=Spinner(text='Chọn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.group)
+        self.group=ModernSpinner(text='Chọn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.group)
         self.group.bind(text=lambda *a:self.reset_topics())
         p.add_widget(self.button('Tải chủ đề (Topic)',lambda:self.submit_action(self.load_topics)))
         self.field(p,'topic_search','Tìm chủ đề');self.fields['topic_search'].bind(text=lambda w,v:self.filter_topics(v))
-        self.topic=Spinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
+        self.topic=ModernSpinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
         self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='1000'
         p.add_widget(self.button('Quét toàn bộ lịch sử',lambda:setattr(self.fields['limit'],'text','0')))
         self.field(p,'from','Từ ngày YYYY-MM-DD (tùy chọn)');self.field(p,'to','Đến ngày YYYY-MM-DD (tùy chọn)')
@@ -62,7 +99,8 @@ class Analyzer(App):
         self.tabs=BoxLayout(size_hint_y=None,height=dp(52),spacing=dp(4));p.add_widget(self.tabs)
         for title,key in [('Người gửi','senders'),('Lặp lại','repeats'),('Nội dung','content')]:
             self.tabs.add_widget(self.button(title,lambda k=key:self.display(k)))
-        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_color=(.13,.18,.25,1),foreground_color=(1,1,1,1));p.add_widget(self.output)
+        self.summary=Label(text='Chưa có kết quả',size_hint_y=None,height=dp(72),font_size='18sp',halign='center');rounded(self.summary,SURFACE);p.add_widget(self.summary)
+        self.output=TextInput(readonly=True,size_hint_y=None,height=dp(420),background_normal='',background_active='',background_color=(0,0,0,0),padding=[dp(12),dp(12)],foreground_color=(1,1,1,1));rounded(self.output,SURFACE);p.add_widget(self.output)
         for ext in ('xlsx','csv','json'):
             p.add_widget(self.button('Lưu / chia sẻ '+ext.upper(),lambda e=ext:self.share(e)))
         p=self.page('history');self.heading(p,'Lịch sử xuất file')
@@ -71,13 +109,15 @@ class Analyzer(App):
     def page(self,key):
         screen=Screen(name=key); scroll=ScrollView();p=BoxLayout(orientation='vertical',size_hint_y=None,spacing=dp(10),padding=dp(4));p.bind(minimum_height=p.setter('height'));scroll.add_widget(p);screen.add_widget(scroll);self.manager.add_widget(screen);return p
     def heading(self,p,t):
-        p.add_widget(Label(text=t,font_size='22sp',size_hint_y=None,height=dp(48)))
+        w=Label(text='[b]'+t+'[/b]',markup=True,font_size='23sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');w.bind(size=lambda a,v:setattr(a,'text_size',v));p.add_widget(w)
     def button(self,t,fn):
-        b=Button(text=t,size_hint_y=None,height=dp(54),background_normal='',background_color=(.15,.32,.55,1),font_size='15sp');b.bind(on_release=lambda *_:fn());return b
+        tone='primary' if t in ('Bắt đầu quét','Đăng nhập','Gửi mã / Kết nối lại','Lưu / chia sẻ XLSX') else ('danger' if t in ('Dừng quét','Đăng xuất') else 'secondary')
+        b=ModernButton(text=t,tone=tone,size_hint_y=None,height=dp(54),font_size='15sp');b.bind(on_release=lambda *_:fn());return b
     def field(self,p,k,h,secret=False):
-        w=TextInput(hint_text=h,password=secret,multiline=False,size_hint_y=None,height=dp(54),padding=[dp(12),dp(15)],font_size='16sp',background_color=(.16,.21,.29,1),foreground_color=(1,1,1,1),hint_text_color=(.7,.75,.8,1));self.fields[k]=w;p.add_widget(w)
+        w=TextInput(hint_text=h,password=secret,multiline=False,size_hint_y=None,height=dp(54),padding=[dp(12),dp(15)],font_size='16sp',background_normal='',background_active='',background_color=(0,0,0,0),foreground_color=(1,1,1,1),hint_text_color=(.7,.75,.8,1));rounded(w,SURFACE);self.fields[k]=w;p.add_widget(w)
     def go(self,k):
         self.manager.current=k
+        for key,b in self.nav_buttons.items():b.select(key==k)
         if k=='history':self.refresh_history()
     def filter_groups(self,v):
         self.group.values=[k for k in self.groups if v.casefold() in k.casefold()]
@@ -186,6 +226,8 @@ class Analyzer(App):
         tables={'01_Tong_quan':[['Nhóm','Topic','Tin nhắn','Người gửi','Đã đọc','Dừng sớm'],[d['group'],d['topic'],len(raw),len(totals),seen,self.cancel]],'02_Top_nguoi_gui':[['ID','Tên','Username','Số tin'],*senders],'03_Top_lap_lai':[['ID','Tên','Nội dung','Số lần','Lượt lặp'],*repeats],'04_Noi_dung_lap':[['Nội dung','Số lần','Người gửi'],*content],'05_Du_lieu_goc':[['ID tin','UTC','ID người gửi','Tên','Username','Nội dung','Link'],*raw],'06_Bai_dang_gan_giong':[['Nội dung A','Nội dung B','Độ giống','Tổng lượt'],*near]}
         self.last=self.export(tables)
         self.results={'senders':senders,'repeats':repeats,'content':content}
+        summary=f'{len(raw):,} tin nhắn   |   {len(totals):,} người gửi'
+        Clock.schedule_once(lambda dt:setattr(self.summary,'text',summary))
         Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
     def finish(self):
         self.progress.value=100;self.go('result');self.display('senders');self.share('xlsx')
