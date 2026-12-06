@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4.2[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4.3[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -114,7 +114,7 @@ class Analyzer(App):
         p.add_widget(self.button('Tải chủ đề (Topic)',lambda:self.submit_action(self.load_topics)))
         self.field(p,'topic_search','Tìm chủ đề');self.fields['topic_search'].bind(text=lambda w,v:self.filter_topics(v))
         self.topic=ModernSpinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
-        p=self.section(self.scan_page,'02  Phạm vi và bộ lọc');self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='1000'
+        p=self.section(self.scan_page,'02  Phạm vi và bộ lọc');self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='0'
         p.add_widget(self.button('Quét toàn bộ lịch sử',lambda:setattr(self.fields['limit'],'text','0')))
         self.field(p,'from','Từ ngày YYYY-MM-DD (tùy chọn)');self.field(p,'to','Đến ngày YYYY-MM-DD (tùy chọn)')
         row=BoxLayout(size_hint_y=None,height=dp(52));self.bots=CheckBox(active=True,size_hint_x=.2);row.add_widget(self.bots);row.add_widget(Label(text='Bỏ qua bot'));p.add_widget(row)
@@ -122,6 +122,7 @@ class Analyzer(App):
         self.progress=ProgressBar(max=100,value=0,size_hint_y=None,height=dp(20));p.add_widget(self.progress)
         p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
         p=self.section(self.scan_page,'04  Merchant Intelligence');self.field(p,'merchant_limit','Số thương gia (0 = tất cả)');self.fields['merchant_limit'].text='0'
+        self.field(p,'workers','Luồng thương gia (1–8)');self.fields['workers'].text='4'
         p.add_widget(self.button('Phân tích bot thương gia',lambda:self.submit_action(self.merchant)))
         p.add_widget(self.button('Nhập Excel / JSON đã quét',self.import_old))
         p.add_widget(self.button('Tiếp tục phân tích đã lưu',lambda:self.submit_action(self.resume_merchant)))
@@ -222,7 +223,7 @@ class Analyzer(App):
             offset_date,offset_id,offset_topic=cursor
         self.topics=topics;Clock.schedule_once(lambda dt:self.filter_topics(''));self.show(f'{len(topics)} chủ đề')
     async def scan(self,d):
-        entity=self.groups[d['group']];limit=int(d['limit'] or 1000)
+        entity=self.groups[d['group']];limit=int(d['limit'] or 0)
         if limit<0:raise ValueError('Nhập 0 để quét toàn bộ hoặc số dương')
         topic=self.topics.get(d['topic'])
         if d['topic']!='Toàn nhóm' and topic is None:raise ValueError('Chọn lại Topic')
@@ -327,21 +328,32 @@ class Analyzer(App):
         pending_wait=db.execute('SELECT until FROM wait_state WHERE job=?',(job,)).fetchone()
         progress(len(saved))
         if pending_wait:await wait_until(pending_wait[0])
+        workers=int(d.get('workers') or 4)
+        if not 1<=workers<=8:raise ValueError('Chọn 1–8 luồng')
+        cooldown=pending_wait[0] if pending_wait else 0
+        gate=asyncio.Lock()
+        next_request=0.0
         async def call(fn):
-            nonlocal reason
+            nonlocal reason,cooldown,next_request
             retries=0
             while not self.cancel:
                 try:
+                    async with gate:
+                        if not await wait_until(cooldown):return None
+                        await asyncio.sleep(max(0,next_request-time.monotonic()))
+                        if self.cancel:return None
+                        next_request=time.monotonic()+0.8
                     result=await fn()
-                    await asyncio.sleep(1.5)
                     return result
                 except FloodWaitError as e:
-                    until=time.time()+e.seconds+2
+                    cooldown=max(cooldown,time.time()+e.seconds+2)
+                    until=cooldown
                     db.execute('INSERT OR REPLACE INTO wait_state VALUES (?,?)',(job,until));db.commit()
                     reason=f'FloodWait {e.seconds}s'
                     if not await wait_until(until):return None
-                    db.execute('DELETE FROM wait_state WHERE job=?',(job,));db.commit()
-                    reason='Hoàn thành'
+                    if time.time()>=cooldown:
+                        db.execute('DELETE FROM wait_state WHERE job=?',(job,));db.commit()
+                        reason='Hoàn thành'
                 except (OSError, asyncio.TimeoutError) as e:
                     retries+=1
                     if retries>=4:
@@ -349,21 +361,20 @@ class Analyzer(App):
                     self.show(f'Mất kết nối, thử lại {retries}/3')
                     await asyncio.sleep(5*retries)
             return None
-        for i,rows in enumerate(selected):
-            if self.cancel:break
+        async def process(rows):
+            if self.cancel:return
             row=rows[0];uid,name,user=row[2:5];span,days,score=stats(rows)
             uid=str(uid)
             if uid in saved:
-                old,old_details=saved[uid];merchants.append(old);details.extend(old_details);continue
-            start_details=len(details)
-            self.show(f'Kiểm tra thương gia {i+1}/{len(selected)}')
+                return
+            local_details=[]
             bio='';status='OK';bots=[];channels=[]
             try:
                 person=await call(lambda:self.client.get_entity(user))
-                if person is None:break
+                if person is None:return
                 if str(person.id)!=uid:raise ValueError('Username đã đổi chủ hoặc ID không khớp')
                 full=await call(lambda:self.client(functions.users.GetFullUserRequest(person)))
-                if full is None:break
+                if full is None:return
                 bio=full.full_user.about or ''
                 refs=list(dict.fromkeys([x.lower() for x in links.findall(bio)]+[x.lower() for row in rows for x in links.findall(row[5]) if x.lower().endswith('bot')]))[:20]
                 for ref in refs:
@@ -380,25 +391,32 @@ class Analyzer(App):
                                 cache[ref]=('Kênh/nhóm',getattr(info.full_chat,'participants_count',None) if info else None,str(target.id))
                             else:cache[ref]=('Khác',None,str(target.id))
                         kind,count,target_id=cache[ref]
-                        details.append([uid,user,ref,kind,count,target_id,'https://t.me/'+ref,'OK' if count is not None else 'Không công khai'])
+                        local_details.append([uid,user,ref,kind,count,target_id,'https://t.me/'+ref,'OK' if count is not None else 'Không công khai'])
                         if kind=='Bot':bots.append((ref,count,target_id))
                         if kind=='Kênh/nhóm':channels.append((ref,count,target_id))
                     except FloodWaitError:raise
-                    except Exception as e:details.append([uid,user,ref,'Lỗi',None,'','https://t.me/'+ref,type(e).__name__])
+                    except Exception as e:local_details.append([uid,user,ref,'Lỗi',None,'','https://t.me/'+ref,type(e).__name__])
             except FloodWaitError as e:
                 status=f'FloodWait {e.seconds}s';self.cancel=True
             except Exception as e:status=type(e).__name__+': '+str(e)
             mau=max((x[1] for x in bots if x[1] is not None),default=None)
             members=max((x[1] for x in channels if x[1] is not None),default=None)
             if self.cancel:
-                del details[start_details:];break
-            merchants.append([uid,name,user,len(rows),span,days,score,mau,members,', '.join(x[0] for x in bots),', '.join(x[0] for x in channels),status])
-            db.execute('INSERT OR REPLACE INTO checkpoint VALUES (?,?,?,?)',(job,uid,json.dumps(merchants[-1]),json.dumps(details[start_details:])))
+                return
+            merchant=[uid,name,user,len(rows),span,days,score,mau,members,', '.join(x[0] for x in bots),', '.join(x[0] for x in channels),status]
+            db.execute('INSERT OR REPLACE INTO checkpoint VALUES (?,?,?,?)',(job,uid,json.dumps(merchant),json.dumps(local_details)))
             for ref,count,bid in bots:
                 if count is not None:db.execute('INSERT INTO snapshots VALUES (?,?,?,?)',(stamp,bid,count,ref))
             db.commit()
-            saved[uid]=(merchants[-1],details[start_details:])
+            saved[uid]=(merchant,local_details)
             progress(len(saved))
+        queue=iter(selected)
+        async def worker():
+            while not self.cancel:
+                rows=next(queue,None)
+                if rows is None:return
+                await process(rows)
+        await asyncio.gather(*(worker() for _ in range(workers)))
         if self.cancel and reason=='Hoàn thành':reason='Người dùng dừng hoặc hủy'
         if len(saved)<total and reason=='Hoàn thành':reason='Chưa hoàn thành'
         merchants=[v[0] for v in saved.values()]
@@ -440,8 +458,8 @@ class Analyzer(App):
     def display(self,k):
         rows=getattr(self,'results',{}).get(k,[])
         if k=='merchant':
-            self.output.text='\n\n'.join(f'{row[0]}. {row[1]} {row[2]}\n{row[3]} | {row[5]}\n{row[4]}' for row in rows[:100])
-        else:self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows[:100])
+            self.output.text='\n\n'.join(f'{row[0]}. {row[1]} {row[2]}\n{row[3]} | {row[5]}\n{row[4]}' for row in rows)
+        else:self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows)
         self.output.cursor=(0,0)
         self.output.scroll_y=0
         Clock.schedule_once(lambda dt:setattr(self.output,'scroll_y',0),.1)
