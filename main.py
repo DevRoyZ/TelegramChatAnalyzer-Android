@@ -91,7 +91,7 @@ class Analyzer(App):
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
         self.manager=ScreenManager()
         root=BoxLayout(orientation='vertical',padding=[dp(16),dp(12),dp(16),dp(12)],spacing=dp(10))
-        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
+        header=Label(text='[b]Telegram Analyzer[/b]  [color=b5c3d8] /  1.4.1[/color]',markup=True,font_size='21sp',size_hint_y=None,height=dp(48),halign='left',valign='middle');header.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(header)
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
@@ -265,7 +265,7 @@ class Analyzer(App):
         Clock.schedule_once(lambda dt:setattr(self.summary,'text',summary))
         Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
     async def merchant(self,d):
-        import math, sqlite3, hashlib
+        import math, sqlite3, hashlib, time
         from telethon import functions, types
         from telethon.errors import FloodWaitError
         if not self.client or not await self.client.is_user_authorized():raise ValueError('Cần đăng nhập')
@@ -274,6 +274,7 @@ class Analyzer(App):
         limit=int(d['merchant_limit'] or 0)
         if limit<0:raise ValueError('Nhập 0 hoặc số dương')
         self.cancel=False
+        self.client.flood_sleep_threshold=0
         candidates=defaultdict(list)
         pattern=re.compile(r'\b(?:bán|giá|order|sale|mở bán|cung cấp|nhận nâng cấp|ib mua|inbox mua)\b|\d+\s*(?:k\b|đ\b|vnd\b|usd\b)',re.I)
         for row in tables['05_Du_lieu_goc'][1:]:
@@ -296,18 +297,45 @@ class Analyzer(App):
         db.commit()
         saved={u:(json.loads(m),json.loads(t)) for u,m,t in db.execute('SELECT uid,merchant,details FROM checkpoint WHERE job=?',(job,))}
         stamp=datetime.now(timezone.utc).isoformat()
+        db.execute('CREATE TABLE IF NOT EXISTS wait_state (job TEXT PRIMARY KEY, until REAL)')
+        db.commit()
+        reason='Hoàn thành'
+        total=len(selected)
+        for old,old_details in saved.values():
+            for x in old_details:
+                if x[3] in ('Bot','Kênh/nhóm','Khác'):cache[x[2]]=(x[3],x[4],x[5])
+        def progress(n):
+            Clock.schedule_once(lambda dt,p=100*n/max(total,1):setattr(self.progress,'value',p))
+            self.show(f'Đã lưu {n}/{total} thương gia')
+        async def wait_until(until):
+            while not self.cancel and time.time()<until:
+                self.show(f'Đã lưu {len(saved)}/{total} | Telegram chờ {max(1,math.ceil(until-time.time()))}s')
+                await asyncio.sleep(min(1,max(0,until-time.time())))
+            return not self.cancel
+        pending_wait=db.execute('SELECT until FROM wait_state WHERE job=?',(job,)).fetchone()
+        progress(len(saved))
+        if pending_wait:await wait_until(pending_wait[0])
         async def call(fn):
+            nonlocal reason
+            retries=0
             while not self.cancel:
                 try:
                     result=await fn()
-                    await asyncio.sleep(.8)
+                    await asyncio.sleep(1.5)
                     return result
                 except FloodWaitError as e:
-                    self.show(f'Telegram yêu cầu chờ {e.seconds}s')
-                    if e.seconds>120:raise
-                    for _ in range(e.seconds+1):
-                        if self.cancel:return None
-                        await asyncio.sleep(1)
+                    until=time.time()+e.seconds+2
+                    db.execute('INSERT OR REPLACE INTO wait_state VALUES (?,?)',(job,until));db.commit()
+                    reason=f'FloodWait {e.seconds}s'
+                    if not await wait_until(until):return None
+                    db.execute('DELETE FROM wait_state WHERE job=?',(job,));db.commit()
+                    reason='Hoàn thành'
+                except (OSError, asyncio.TimeoutError) as e:
+                    retries+=1
+                    if retries>=4:
+                        reason='Lỗi mạng: '+str(e);self.cancel=True;return None
+                    self.show(f'Mất kết nối, thử lại {retries}/3')
+                    await asyncio.sleep(5*retries)
             return None
         for i,rows in enumerate(selected):
             if self.cancel:break
@@ -356,6 +384,12 @@ class Analyzer(App):
             for ref,count,bid in bots:
                 if count is not None:db.execute('INSERT INTO snapshots VALUES (?,?,?,?)',(stamp,bid,count,ref))
             db.commit()
+            saved[uid]=(merchants[-1],details[start_details:])
+            progress(len(saved))
+        if self.cancel and reason=='Hoàn thành':reason='Người dùng dừng hoặc hủy'
+        if len(saved)<total and reason=='Hoàn thành':reason='Chưa hoàn thành'
+        merchants=[v[0] for v in saved.values()]
+        details=[x for v in saved.values() for x in v[1]]
         merchants.sort(key=lambda x:(x[7] is not None,x[7] or 0,x[6]),reverse=True)
         ranked=[[i+1,*x] for i,x in enumerate(merchants)]
         out=dict(tables)
@@ -369,12 +403,13 @@ class Analyzer(App):
         out['12_Lich_su_MAU']=[['UTC','ID bot','MAU','Username'],*list(db.execute('SELECT DISTINCT stamp,bot,mau,username FROM snapshots ORDER BY stamp DESC'))]
         db.close()
         out['09_Phuong_phap']=[['Ghi chú'],['Xếp theo MAU bot lớn nhất, sau đó điểm hoạt động. Thiếu MAU không phải 0.'],['Bài bán nhận diện bằng từ khóa; không xác minh giao dịch.'],['Bot chung nhận diện bằng ID liên kết; không cộng MAU giữa các bot.'],['Đọc bio và bot trong bài đăng, tối đa 20 liên kết; không chứng minh quyền sở hữu.'],[datetime.now(timezone.utc).isoformat()]]
+        out['13_Tien_do']=[['Trạng thái','Đã lưu','Tổng ứng viên','UTC'],[reason,len(saved),total,datetime.now(timezone.utc).isoformat()]]
         self.last=self.export(out)
         if not hasattr(self,'results'):self.results={}
         self.results['merchant']=[[x[0],x[2], '@'+x[3], 'MAU: '+str(x[8] if x[8] is not None else 'N/A'), 'Bot: '+x[10], 'Điểm: '+str(x[7])] for x in ranked]
         Clock.schedule_once(lambda dt:self.go('result'))
         Clock.schedule_once(lambda dt:self.display('merchant'))
-        self.show(f'Đã kiểm tra {len(ranked)} thương gia'+(' (dừng sớm)' if self.cancel else ''))
+        self.show(f'Đã lưu {len(ranked)}/{total} | {reason}')
     async def resume_merchant(self,d):
         import sqlite3
         path=os.path.join(self.user_data_dir,'merchant.sqlite')
@@ -388,7 +423,12 @@ class Analyzer(App):
         self.progress.value=100;self.go('result');self.display('senders');self.share('xlsx')
     def display(self,k):
         rows=getattr(self,'results',{}).get(k,[])
-        self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows[:100])
+        if k=='merchant':
+            self.output.text='\n\n'.join(f'{row[0]}. {row[1]} {row[2]}\n{row[3]} | {row[5]}\n{row[4]}' for row in rows[:100])
+        else:self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows[:100])
+        self.output.cursor=(0,0)
+        self.output.scroll_y=0
+        Clock.schedule_once(lambda dt:setattr(self.output,'scroll_y',0),.1)
     def export(self,tables):
         from openpyxl import Workbook
         from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
