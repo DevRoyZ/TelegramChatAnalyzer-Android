@@ -1,0 +1,5 @@
+.buildozer/
+bin/
+*.session*
+__pycache__/
+.env
