@@ -16,7 +16,7 @@ from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.progressbar import ProgressBar
-from kivy.graphics import Color, RoundedRectangle
+from kivy.graphics import Color, RoundedRectangle, Line, Ellipse
 from kivy.utils import get_color_from_hex
 
 BG=get_color_from_hex('#10151F')
@@ -33,6 +33,32 @@ def rounded(widget, color, radius=16):
         shape.pos=widget.pos;shape.size=widget.size
     widget.bind(pos=sync,size=sync)
     return tint
+
+class NavButton( Button ):
+    def __init__(self, key, **kw):
+        super().__init__(**kw)
+        self.key=key;self.background_normal='';self.background_down='';self.background_color=(0,0,0,0)
+        self.tint=rounded(self,SURFACE,18)
+        self.bind(pos=self.draw_icon,size=self.draw_icon)
+        self.select(False)
+    def select(self,active):
+        self.tint.rgba=ACCENT if active else SURFACE
+        self.color=INK if active else MUTED
+        self.draw_icon()
+    def draw_icon(self,*args):
+        self.canvas.after.clear()
+        x=self.center_x;y=self.top-dp(16);u=dp(7)
+        with self.canvas.after:
+            Color(*self.color)
+            if self.key=='login':
+                Line(circle=(x,y,u),width=1.4);Line(points=[x,y-u,x,y-2*u,x+u,y-2*u],width=1.4)
+            elif self.key=='scan':
+                Line(rectangle=(x-u,y-u,2*u,2*u),width=1.4);Line(points=[x-u,y,x+u,y],width=1.4)
+            elif self.key=='result':
+                for i,h in enumerate((.7,1.4,2)):
+                    Line(points=[x-u+i*u,y-u,x-u+i*u,y-u+h*u],width=2)
+            else:
+                Line(circle=(x,y,u),width=1.4);Line(points=[x,y+u*.6,x,y,x+u*.5,y-u*.3],width=1.4)
 
 class ModernButton(Button):
     def __init__(self, tone='secondary', **kw):
@@ -69,7 +95,7 @@ class Analyzer(App):
         self.nav_buttons={}
         nav=BoxLayout(size_hint_y=None,height=dp(58),spacing=dp(6))
         for title,key in [('Kết nối','login'),('Quét','scan'),('Kết quả','result'),('Lịch sử','history')]:
-            b=self.button(title,lambda k=key:self.go(k));b.select(key=='login');self.nav_buttons[key]=b;nav.add_widget(b)
+            b=NavButton(key,text='\n'+title,font_size='12sp');b.bind(on_release=lambda _,k=key:self.go(k));b.select(key=='login');self.nav_buttons[key]=b;nav.add_widget(b)
         root.add_widget(self.manager)
         self.status=Label(text='Sẵn sàng',size_hint_y=None,height=dp(56),font_size='13sp',color=MUTED,halign='center',valign='middle')
         self.status.bind(size=lambda w,v:setattr(w,'text_size',v));root.add_widget(self.status);root.add_widget(nav)
@@ -80,7 +106,7 @@ class Analyzer(App):
         p.add_widget(self.button('Gửi mã / Kết nối lại',lambda:self.submit_action(self.connect)))
         p.add_widget(self.button('Đăng nhập',lambda:self.submit_action(self.login)))
         p.add_widget(self.button('Đăng xuất',lambda:self.submit_action(self.logout)))
-        p=self.page('scan');self.heading(p,'Chọn phạm vi phân tích')
+        p=self.page('scan');self.heading(p,'Phân tích');p=self.section(p,'01  Nhóm và chủ đề')
         p.add_widget(self.button('Tải danh sách nhóm',lambda:self.submit_action(self.load)))
         self.field(p,'search','Tìm nhóm');self.fields['search'].bind(text=lambda w,v:self.filter_groups(v))
         self.group=ModernSpinner(text='Chọn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.group)
@@ -88,11 +114,11 @@ class Analyzer(App):
         p.add_widget(self.button('Tải chủ đề (Topic)',lambda:self.submit_action(self.load_topics)))
         self.field(p,'topic_search','Tìm chủ đề');self.fields['topic_search'].bind(text=lambda w,v:self.filter_topics(v))
         self.topic=ModernSpinner(text='Toàn nhóm',size_hint_y=None,height=dp(56),option_cls=Option);p.add_widget(self.topic)
-        self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='1000'
+        p=self.section(self.scan_page,'02  Phạm vi và bộ lọc');self.field(p,'limit','Số tin nhắn (0 = toàn bộ lịch sử)');self.fields['limit'].text='1000'
         p.add_widget(self.button('Quét toàn bộ lịch sử',lambda:setattr(self.fields['limit'],'text','0')))
         self.field(p,'from','Từ ngày YYYY-MM-DD (tùy chọn)');self.field(p,'to','Đến ngày YYYY-MM-DD (tùy chọn)')
         row=BoxLayout(size_hint_y=None,height=dp(52));self.bots=CheckBox(active=True,size_hint_x=.2);row.add_widget(self.bots);row.add_widget(Label(text='Bỏ qua bot'));p.add_widget(row)
-        p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
+        p=self.section(self.scan_page,'03  Thực hiện');p.add_widget(self.button('Bắt đầu quét',lambda:self.submit_action(self.scan)))
         self.progress=ProgressBar(max=100,value=0,size_hint_y=None,height=dp(20));p.add_widget(self.progress)
         p.add_widget(self.button('Dừng quét',lambda:setattr(self,'cancel',True)))
         p=self.page('result');self.heading(p,'Kết quả phân tích')
@@ -106,6 +132,10 @@ class Analyzer(App):
         p=self.page('history');self.heading(p,'Lịch sử xuất file')
         self.history=BoxLayout(orientation='vertical',size_hint_y=None,spacing=dp(8));self.history.bind(minimum_height=self.history.setter('height'));p.add_widget(self.history)
         return root
+    def section(self,parent,title):
+        if title.startswith('01'):self.scan_page=parent
+        card=BoxLayout(orientation='vertical',size_hint_y=None,padding=dp(12),spacing=dp(9));card.bind(minimum_height=card.setter('height'));rounded(card,get_color_from_hex('#182230'),20);parent.add_widget(card)
+        label=Label(text=title,color=MUTED,font_size='14sp',size_hint_y=None,height=dp(28),halign='left',valign='middle');label.bind(size=lambda w,v:setattr(w,'text_size',v));card.add_widget(label);return card
     def page(self,key):
         screen=Screen(name=key); scroll=ScrollView();p=BoxLayout(orientation='vertical',size_hint_y=None,spacing=dp(10),padding=dp(4));p.bind(minimum_height=p.setter('height'));scroll.add_widget(p);screen.add_widget(scroll);self.manager.add_widget(screen);return p
     def heading(self,p,t):
@@ -148,16 +178,16 @@ class Analyzer(App):
         self.client=TelegramClient(os.path.join(self.user_data_dir,'telegram'),int(d['id']),d['hash'])
         await self.client.connect()
         if await self.client.is_user_authorized():self.show('Đã kết nối');Clock.schedule_once(lambda dt:self.go('scan'));return
-        await self.client.send_code_request(d['phone']);self.show('Code sent')
+        await self.client.send_code_request(d['phone']);self.show('Đã gửi mã xác nhận')
     async def login(self,d):
         from telethon.errors import SessionPasswordNeededError
-        if not self.client:raise ValueError('Send code first')
+        if not self.client:raise ValueError('Hãy gửi mã xác nhận trước')
         if not await self.client.is_user_authorized():
             if not self.need_password:
                 try: await self.client.sign_in(d['phone'],d['code'])
                 except SessionPasswordNeededError:self.need_password=True
             if self.need_password:
-                if not d['password']:self.show('Enter 2FA password and sign in again');return
+                if not d['password']:self.show('Nhập mật khẩu 2FA rồi đăng nhập lại');return
                 await self.client.sign_in(password=d['password']);self.need_password=False
         self.show('Đã đăng nhập');Clock.schedule_once(lambda dt:self.go('scan'))
         Clock.schedule_once(lambda dt:self.clear_secrets())
