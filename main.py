@@ -5,6 +5,7 @@ from difflib import SequenceMatcher
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
+from kivy.core.text import LabelBase
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.textinput import TextInput
@@ -22,6 +23,8 @@ class Option(SpinnerOption):
 
 class Analyzer(App):
     def build(self):
+        font='/system/fonts/Roboto-Regular.ttf'
+        if os.path.isfile(font):LabelBase.register(name='Roboto',fn_regular=font)
         Window.clearcolor=(.07,.10,.15,1)
         Window.softinput_mode='below_target'
         self.loop=None; self.client=None; self.groups={}; self.topics={}; self.busy=False; self.need_password=False; self.cancel=False; self.fields={}; self.last=None
@@ -130,7 +133,8 @@ class Analyzer(App):
         if not getattr(entity,'forum',False):self.show('Nhóm không có Topic');return
         topics={};offset_date=None;offset_id=0;offset_topic=0
         while True:
-            result=await self.client(functions.channels.GetForumTopicsRequest(channel=entity,offset_date=offset_date,offset_id=offset_id,offset_topic=offset_topic,limit=100))
+            namespace=functions.channels if hasattr(functions.channels,'GetForumTopicsRequest') else functions.messages
+            result=await self.client(namespace.GetForumTopicsRequest(channel=entity,offset_date=offset_date,offset_id=offset_id,offset_topic=offset_topic,limit=100))
             batch=[t for t in result.topics if hasattr(t,'title')]
             for t in batch:topics[f'{t.title} [{t.id}]']=t.id
             if len(result.topics)<100 or not batch:break
@@ -181,7 +185,7 @@ class Analyzer(App):
         self.results={'senders':senders,'repeats':repeats,'content':content}
         Clock.schedule_once(lambda dt:self.finish());self.show('Đã xuất dữ liệu'+(' (quét dừng sớm)' if self.cancel else ''))
     def finish(self):
-        self.progress.value=100;self.go('result');self.display('senders')
+        self.progress.value=100;self.go('result');self.display('senders');self.share('xlsx')
     def display(self,k):
         rows=getattr(self,'results',{}).get(k,[])
         self.output.text='\n\n'.join(' | '.join(map(str,row)) for row in rows[:100])
